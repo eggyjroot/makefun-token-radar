@@ -1,11 +1,13 @@
-// Token Launch Radar (radar-2) — entry program for make.fun bounty token-radar-01.
+// Token Launch Radar (radar-3) — entry program for make.fun bounty token-radar-01.
 // Node 22, standard library only.
 //
 // Reads the sealed snapshot (/input/snapshot.json, or --input <file|dir>), scores every
-// pre-token protocol the snapshot supports with the category-calibrated model in
-// lib/model.ts, writes /output/board.json and /output/data.js, copies dashboard/ and
-// screenshots/ into /output, and writes /output/dossier.json last with the vendored
-// make.fun library, so the scorer's rebuild matches byte for byte.
+// pre-token protocol the snapshot supports with the expected-value model in lib/model.ts
+// (launch odds x category-calibrated conditional value, validated on two held-out gates,
+// bootstrap rank ranges, net-of-carry farm verdicts), writes /output/board.json and
+// /output/data.js, copies dashboard/ and screenshots/ into /output, and writes
+// /output/dossier.json last with the vendored make.fun library, so the scorer's rebuild
+// matches byte for byte.
 //
 // Local run:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../kits/token-radar-01/token-radar-01-kit/input/snapshot.json
 
@@ -78,5 +80,6 @@ writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEX
 
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} watchlist, ${board.length} ranked (${radar.early_size} early, ${radar.borderline_size} borderline), calibrated on ${radar.calibration_comps} live comps (global median ${radar.global_median_multiple}x)\n` +
+    `token radar: odds universe ${radar.odds.universe_n} (${radar.odds.positives} live); temporal gate AUC ${radar.validation.temporal.auc} Brier ${radar.validation.temporal.brier} (n=${radar.validation.temporal.n}); category gate AUC ${radar.validation.category_holdout.auc} Brier ${radar.validation.category_holdout.brier} (n=${radar.validation.category_holdout.n}); bootstrap ${radar.bootstrap.reps} reps; board hash ${radar.integrity.board_hash}\n` +
     `token radar: wrote board.json, data.js, dashboard (${dash.length} files), screenshots (${shots.length}) and dossier.json to ${out}\n`,
 );
