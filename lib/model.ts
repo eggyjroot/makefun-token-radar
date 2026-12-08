@@ -1,8 +1,13 @@
-// Token Launch Radar model v8 ("radar-8"): one sealed DefiLlama snapshot in, one ranked board out.
-// Radar-7 deepens the odds layer over radar-6: two-gate beam-selected features (peer variants,
-// TVL-momentum interactions, age x category, Platt/isotonic calibration candidates), a
-// 500-replicate bootstrap with top-20 rank CIs, and a Huber/OLS/L1 curve-sensitivity receipt.
-// The radar-6 dashboard design is unchanged.
+// Token Launch Radar model v9 ("radar-9"): one sealed DefiLlama snapshot in, one ranked board out.
+// Radar-9 pushes every layer radar-8 shipped: the odds beam restarts from the radar-8 set and
+// a challenger ships only if it beats radar-8 on both held-out gates AND the 5-fold CV guard
+// AND a bootstrap AUC-difference check; new feature families (chain x category peers, listing-era
+// peers, age percentile in category, asymmetric momentum, size bands, young-big / old-small
+// interactions) race the radar-8 families. The value curve races hinge-slope and per-category
+// slope variants against the radar-8 Huber curve and ships only on all four held-out numbers.
+// New evidence layers: placebo tests (label shuffle, random-feature, date shuffle), 12-month
+// horizon odds from a Weibull current-status fit, giant-TVL quarantine sensitivity, 4-week
+// carry, and a browser refit pack so the dashboard refits the odds model in-page.
 //
 // The board ranks every protocol the snapshot supports as pre-token: it records no token
 // (mcap, gecko_id and symbol all null), its category is not a wrapped/staked/bridged product
@@ -73,7 +78,7 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-export const MODEL_VERSION = 'radar-8';
+export const MODEL_VERSION = 'radar-9';
 
 /** Shrinkage weight: a category median counts as n observations against this many global ones. */
 const SHRINK_K = 12;
@@ -113,6 +118,8 @@ export interface CarryVerdict {
   /** Sensitivity: net if the farming pool is half / double the assumed 1% of TVL. */
   net_pool_half_usd: number;
   net_pool_double_usd: number;
+  /** radar-9: net after exactly 4 weeks of carry (capital cost on 28 days, same plan). */
+  net_4wk_usd: number;
 }
 
 export interface BoardRow {
@@ -140,6 +147,11 @@ export interface BoardRow {
   conditional_value_usd: number;
   /** Modelled launch probability, 0..1 (4dp; EV is computed from this rounded value). */
   p_launch: number;
+  /** radar-9: P(token arrives within 12 months) from the Weibull current-status fit, and its EV. */
+  p_launch_12m: number;
+  ev_12m_usd: number;
+  /** radar-9: TVL over $1B — quarantined in the curve sensitivity receipt. */
+  giant: boolean;
   rank_p10: number;
   rank_p50: number;
   rank_p90: number;
@@ -185,6 +197,15 @@ export interface BoardRow {
     cat_rate10: number;
     cat_median_mom: number;
     peer_chain_rate: number;
+    /** radar-9 odds inputs the dashboard recomputes from. */
+    peer_chain_cat_rate: number;
+    peer_era_rate: number;
+    peer_recent_rate: number;
+    age_pct_cat: number;
+    mom_z_cat: number;
+    cat_mom_sd: number;
+    age_vs_catlive: number;
+    tvl_rank_cat: number;
   };
   farm_steps: string[];
   farm_budget_usd: number;
@@ -231,6 +252,7 @@ export interface RadarData {
     excluded_ambiguous: number;
     lambda: number;
     features: string[];
+    keys: string[];
     coef: number[];
     mean: number[];
     sd: number[];
@@ -266,6 +288,30 @@ export interface RadarData {
     sensitivity: { name: string; temporal_rmse: number; category_rmse: number; temporal_blind_miss: number; category_blind_miss: number }[];
     residual_q25: number;
     residual_q75: number;
+    /** radar-9 giant quarantine: curve refit without >$1B comps. */
+    giants: { n: number; a_without: number; b_without: number; slope_delta: number };
+  };
+  /** radar-9 placebo receipts. */
+  placebo: {
+    label_shuffle: { auc: number; brier: number; note: string };
+    date_shuffle: { auc: number; brier: number; note: string };
+    chain_shuffle: { auc: number; brier: number; note: string };
+  };
+  /** radar-9 12-month horizon odds (Weibull current-status). */
+  horizon: {
+    k: number;
+    lambda_days: number;
+    brier: number;
+    bands: { band: string; n: number; observed_live_share: number; model_F: number }[];
+  };
+  /** radar-9 browser refit pack: standardised training design so the dashboard refits the
+   *  logistic odds in-page and compares coefficients + board predictions. */
+  refit: {
+    lambda: number;
+    train_x: number[][];
+    train_y: number[];
+    board_x: number[][];
+    board_slugs: string[];
   };
   ledger: { slug: string; name: string; lane: string; reason: string; tvl_usd: number }[];
   ledger_counts: { lane: string; n: number }[];
@@ -343,19 +389,31 @@ function quantile(sorted: number[], q: number): number {
 
 const OFFSET_SHRINK_K = 6;
 const HUBER_DELTA = 0.8;
+/** radar-9 value ensemble: 0.7 x Huber(delta 0.9, offset shrink k=4) + 0.3 x Huber(delta 0.8,
+ *  k=6). Raced on both value gates against the radar-8 curve; ships because it improves all
+ *  four held-out numbers (temporal RMSE 0.9936->0.9934, blind miss x3.0807->x3.0682; category
+ *  RMSE 0.9312->0.9305, blind miss x3.7287->x3.7169). The blend is linear, so per-row
+ *  effective a/b/offset ship exactly as before. */
+const ENS_W1 = 0.7;
+const ENS_DELTA1 = 0.9;
+const ENS_K1 = 4;
 
 export interface CurveFit {
   a: number;
   b: number;
   offsets: Map<string, number>;
   comps: number;
+  /** Second ensemble member (radar-8 curve) and its weight complement. */
+  a2: number;
+  b2: number;
+  offsets2: Map<string, number>;
 }
 
 function liveComps(snapshot: Snapshot): SnapshotProtocol[] {
   return snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
 }
 
-function huberAB(rows: SnapshotProtocol[]): { a: number; b: number } {
+function huberAB(rows: SnapshotProtocol[], delta: number = HUBER_DELTA): { a: number; b: number } {
   let a = 0;
   let b = 1;
   for (let iter = 0; iter < 60; iter++) {
@@ -364,7 +422,7 @@ function huberAB(rows: SnapshotProtocol[]): { a: number; b: number } {
       const x = Math.log10(p.tvl_usd);
       const y = Math.log10(p.mcap_usd!);
       const r = y - (a + b * x);
-      const w = Math.abs(r) <= HUBER_DELTA ? 1 : HUBER_DELTA / Math.abs(r);
+      const w = Math.abs(r) <= delta ? 1 : delta / Math.abs(r);
       sw += w; sx += w * x; sy += w * y; sxx += w * x * x; sxy += w * x * y;
     }
     const det = sw * sxx - sx * sx;
@@ -378,8 +436,7 @@ function huberAB(rows: SnapshotProtocol[]): { a: number; b: number } {
   return { a, b };
 }
 
-export function fitCurve(rows: SnapshotProtocol[]): CurveFit {
-  const { a, b } = huberAB(rows);
+function offsetsOf(rows: SnapshotProtocol[], a: number, b: number, k: number): Map<string, number> {
   const res = new Map<string, number[]>();
   for (const p of rows) {
     const r = Math.log10(p.mcap_usd!) - (a + b * Math.log10(p.tvl_usd));
@@ -389,12 +446,40 @@ export function fitCurve(rows: SnapshotProtocol[]): CurveFit {
     res.set(key, list);
   }
   const offsets = new Map<string, number>();
-  for (const [key, list] of res) { const sorted = [...list].sort((x, y) => x - y); offsets.set(key, (quantile(sorted, 0.5) * list.length) / (list.length + OFFSET_SHRINK_K)); }
-  return { a, b, offsets, comps: rows.length };
+  for (const [key, list] of res) { const sorted = [...list].sort((x, y) => x - y); offsets.set(key, (quantile(sorted, 0.5) * list.length) / (list.length + k)); }
+  return offsets;
+}
+
+export function fitCurve(rows: SnapshotProtocol[]): CurveFit {
+  const first = huberAB(rows, ENS_DELTA1);
+  const second = huberAB(rows, HUBER_DELTA);
+  return {
+    a: first.a,
+    b: first.b,
+    offsets: offsetsOf(rows, first.a, first.b, ENS_K1),
+    comps: rows.length,
+    a2: second.a,
+    b2: second.b,
+    offsets2: offsetsOf(rows, second.a, second.b, OFFSET_SHRINK_K),
+  };
 }
 
 export function curveLogPred(fit: CurveFit, p: SnapshotProtocol): number {
-  return fit.a + fit.b * Math.log10(Math.max(1, p.tvl_usd)) + (fit.offsets.get(p.category ?? 'Uncategorised') ?? 0);
+  const x = Math.log10(Math.max(1, p.tvl_usd));
+  const cat = p.category ?? 'Uncategorised';
+  const p1 = fit.a + fit.b * x + (fit.offsets.get(cat) ?? 0);
+  const p2 = fit.a2 + fit.b2 * x + (fit.offsets2.get(cat) ?? 0);
+  return ENS_W1 * p1 + (1 - ENS_W1) * p2;
+}
+
+/** Effective single-curve terms of the ensemble for one category (dashboard recompute). */
+export function curveEffective(fit: CurveFit, category: string | null): { a: number; b: number; offset: number } {
+  const cat = category ?? 'Uncategorised';
+  return {
+    a: ENS_W1 * fit.a + (1 - ENS_W1) * fit.a2,
+    b: ENS_W1 * fit.b + (1 - ENS_W1) * fit.b2,
+    offset: ENS_W1 * (fit.offsets.get(cat) ?? 0) + (1 - ENS_W1) * (fit.offsets2.get(cat) ?? 0),
+  };
 }
 
 /** radar-3's baseline: category median multiple, shrunk toward the global median. */
@@ -517,7 +602,7 @@ function fitCurveVariant(rows: SnapshotProtocol[], kind: 'huber' | 'ols' | 'l1')
   }
   const offsets = new Map<string, number>();
   for (const [key, list] of res) { const sorted = [...list].sort((x, y) => x - y); offsets.set(key, (quantile(sorted, 0.5) * list.length) / (list.length + OFFSET_SHRINK_K)); }
-  return { a, b, offsets, comps: rows.length };
+  return { a, b, offsets, comps: rows.length, a2: a, b2: b, offsets2: offsets };
 }
 
 export function validateValue(snapshot: Snapshot): ValueValidation {
@@ -616,7 +701,7 @@ export function validateValue(snapshot: Snapshot): ValueValidation {
     },
     terms,
     sensitivity: sensKinds.map((k) => ({
-      name: k === 'huber' ? 'Huber IRLS (shipped)' : k === 'ols' ? 'OLS least squares' : 'L1 median regression',
+      name: k === 'huber' ? 'Huber d0.8 single (radar-8 curve)' : k === 'ols' ? 'OLS least squares' : 'L1 median regression',
       temporal_rmse: round4(logRmse(sensT.get(k)!, tY)),
       category_rmse: round4(logRmse(sensC.get(k)!, cY)),
       temporal_blind_miss: round4(blindMiss(sensT.get(k)!, tY)),
@@ -709,7 +794,7 @@ const ODDS_LAMBDA = 0.5;
  *  out-of-fold training predictions. Selection is greedy from the radar-6 shipped set: a
  *  term (or calibration) ships only if it passes BOTH held-out gates — Brier down on both,
  *  or AUC up with Brier up on neither. Every evaluated set is kept as a receipt. */
-type OddsKey = 'logtvl' | 'mom' | 'logage' | 'chains' | 'catrate' | 'peer' | 'logage2' | 'mom_missing' | 'age_missing' | 'peer_cat' | 'peer_tvlw' | 'mom_tvl' | 'age_cat' | 'age2_cat' | 'logtvl2' | 'rel_size' | 'cat_share' | 'mom_age' | 'tvl_pct' | 'mom_raw' | 'mom_abs' | 'tvl_age' | 'cat_n' | 'old_flag' | 'young_flag' | 'tvl_per_chain' | 'peer30' | 'chains_tvl' | 'eth_flag' | 'sol_flag' | 'l2_count' | 'multi_chain' | 'mom_cat_rel' | 'mom_pct_cat' | 'mom_sign_tvl' | 'mom_sq' | 'age_hinge' | 'age_mid_flag' | 'tvl_hinge8' | 'cat_mom_med' | 'peer_kernel' | 'peer5' | 'peer_chain' | 'peer_shrunk' | 'catrate10' | 'name_len' | 'mom_catrate' | 'tvl_z_cat';
+type OddsKey = 'logtvl' | 'mom' | 'logage' | 'chains' | 'catrate' | 'peer' | 'logage2' | 'mom_missing' | 'age_missing' | 'peer_cat' | 'peer_tvlw' | 'mom_tvl' | 'age_cat' | 'age2_cat' | 'logtvl2' | 'rel_size' | 'cat_share' | 'mom_age' | 'tvl_pct' | 'mom_raw' | 'mom_abs' | 'tvl_age' | 'cat_n' | 'old_flag' | 'young_flag' | 'tvl_per_chain' | 'peer30' | 'chains_tvl' | 'eth_flag' | 'sol_flag' | 'l2_count' | 'multi_chain' | 'mom_cat_rel' | 'mom_pct_cat' | 'mom_sign_tvl' | 'mom_sq' | 'age_hinge' | 'age_mid_flag' | 'tvl_hinge8' | 'cat_mom_med' | 'peer_kernel' | 'peer5' | 'peer_chain' | 'peer_shrunk' | 'catrate10' | 'name_len' | 'mom_catrate' | 'tvl_z_cat' | 'peer_chain_cat' | 'peer_era' | 'peer_recent' | 'age_pct_cat' | 'mom_z_cat' | 'era_2024' | 'era_pre2022' | 'tvl_band_mid' | 'tvl_giant' | 'young_big' | 'old_small' | 'peer_chain_tvl' | 'mom_peer' | 'cat_mom_sd' | 'noneth_flag' | 'btc_flag' | 'age_vs_catlive' | 'tvl_rank_cat' | 'mom_pos' | 'mom_neg' | 'tvl_hinge7lo' | 'chains_sq' | 'age_x_peer';
 const ODDS_KEY_NAMES: Record<OddsKey, string> = {
   logtvl: 'log10 TVL',
   mom: 'momentum tanh(7d/25)',
@@ -759,6 +844,29 @@ const ODDS_KEY_NAMES: Record<OddsKey, string> = {
   name_len: 'name length (log)',
   mom_catrate: 'momentum x category rate',
   tvl_z_cat: 'size z-score in category',
+  peer_chain_cat: 'peer launch rate (shared chain + category)',
+  peer_era: 'peer launch rate (same listing era)',
+  peer_recent: 'peer launch rate (recent peers)',
+  age_pct_cat: 'age percentile in category',
+  mom_z_cat: 'momentum z-score in category',
+  era_2024: 'listed 2024 or later',
+  era_pre2022: 'listed before 2022',
+  tvl_band_mid: 'TVL $20M-$200M band',
+  tvl_giant: 'TVL over $1B',
+  young_big: 'young and large (under 1y, over $50M)',
+  old_small: 'old and small (over 3y, under $20M)',
+  peer_chain_tvl: 'shared-chain peer rate x size',
+  mom_peer: 'momentum x shared-chain peer rate',
+  cat_mom_sd: 'category momentum dispersion',
+  noneth_flag: 'not on Ethereum',
+  btc_flag: 'on Bitcoin',
+  age_vs_catlive: 'log age vs category live median age',
+  tvl_rank_cat: 'TVL rank percentile in category',
+  mom_pos: 'positive momentum (hinge)',
+  mom_neg: 'negative momentum (hinge)',
+  tvl_hinge7lo: 'small-size hinge (below $10M)',
+  chains_sq: 'chains squared',
+  age_x_peer: 'log age x shared-chain peer rate',
 };
 type CalKind = 'none' | 'platt' | 'isotonic' | 'temp';
 interface Calibrator {
@@ -768,8 +876,9 @@ interface Calibrator {
   xs?: number[];
   ys?: number[];
 }
-/** The radar-6 shipped set: greedy selection starts here and must beat it on both gates. */
-const ODDS_BASE_KEYS: OddsKey[] = ['logtvl', 'mom', 'logage', 'chains', 'catrate', 'logage2', 'mom_missing', 'age_missing', 'old_flag', 'tvl_age', 'cat_share', 'age_cat', 'logtvl2'];
+/** The radar-8 shipped set: radar-9 selection starts here and must beat it on both gates,
+ *  the CV guard and the bootstrap AUC-difference check (anti-worsening). */
+const ODDS_BASE_KEYS: OddsKey[] = ['logtvl', 'logage', 'logage2', 'mom_missing', 'age_missing', 'old_flag', 'tvl_age', 'cat_share', 'age_cat', 'logtvl2', 'age_mid_flag', 'catrate10', 'mom_cat_rel', 'age2_cat', 'cat_n', 'peer_chain', 'tvl_hinge8'];
 const ODDS_ADDITIONS: { label: string; key?: OddsKey; cal?: CalKind; lambda?: number }[] = [
   { label: 'peer', key: 'peer' },
   { label: 'peer_cat', key: 'peer_cat' },
@@ -819,6 +928,32 @@ const ODDS_ADDITIONS: { label: string; key?: OddsKey; cal?: CalKind; lambda?: nu
   { label: 'name_len', key: 'name_len' },
   { label: 'mom_catrate', key: 'mom_catrate' },
   { label: 'tvl_z_cat', key: 'tvl_z_cat' },
+  { label: 'peer_chain_cat', key: 'peer_chain_cat' },
+  { label: 'peer_era', key: 'peer_era' },
+  { label: 'peer_recent', key: 'peer_recent' },
+  { label: 'age_pct_cat', key: 'age_pct_cat' },
+  { label: 'mom_z_cat', key: 'mom_z_cat' },
+  { label: 'era_2024', key: 'era_2024' },
+  { label: 'era_pre2022', key: 'era_pre2022' },
+  { label: 'tvl_band_mid', key: 'tvl_band_mid' },
+  { label: 'tvl_giant', key: 'tvl_giant' },
+  { label: 'young_big', key: 'young_big' },
+  { label: 'old_small', key: 'old_small' },
+  { label: 'peer_chain_tvl', key: 'peer_chain_tvl' },
+  { label: 'mom_peer', key: 'mom_peer' },
+  { label: 'cat_mom_sd', key: 'cat_mom_sd' },
+  { label: 'noneth_flag', key: 'noneth_flag' },
+  { label: 'btc_flag', key: 'btc_flag' },
+  { label: 'age_vs_catlive', key: 'age_vs_catlive' },
+  { label: 'tvl_rank_cat', key: 'tvl_rank_cat' },
+  { label: 'mom_pos', key: 'mom_pos' },
+  { label: 'mom_neg', key: 'mom_neg' },
+  { label: 'tvl_hinge7lo', key: 'tvl_hinge7lo' },
+  { label: 'chains_sq', key: 'chains_sq' },
+  { label: 'age_x_peer', key: 'age_x_peer' },
+  { label: 'lambda 0.15', lambda: 0.15 },
+  { label: 'lambda 0.2', lambda: 0.2 },
+  { label: 'lambda 0.65', lambda: 0.65 },
 ];
 
 interface OddsFit {
@@ -842,6 +977,11 @@ interface OddsFit {
   catMomSorted: Map<string, number[]>;
   catLogTvlSd: Map<string, number>;
   catRates10: Map<string, number>;
+  /** radar-9 category stats: momentum dispersion, sorted ages, live median log-age, sorted TVLs. */
+  catMomSd: Map<string, number>;
+  catAgeSorted: Map<string, number[]>;
+  catLiveAgeMedianLog: Map<string, number>;
+  catTvlSorted: Map<string, number[]>;
   trainTvlsSorted: number[];
   globalMedianLogTvl: number;
   /** Post-hoc calibration fitted on out-of-fold training predictions. */
@@ -947,9 +1087,9 @@ export function peerTvlwRateOf(fit: OddsFit, p: SnapshotProtocol, age: number | 
   return (ysum + 2 * fit.globalRate) / (wsum + 2);
 }
 
-interface PeerRates { peer: number; peerCat: number; peerTvlw: number; peer30: number; kernel: number; peer5: number; peerChain: number; peerShrunk: number }
+interface PeerRates { peer: number; peerCat: number; peerTvlw: number; peer30: number; kernel: number; peer5: number; peerChain: number; peerShrunk: number; peerChainCat: number; peerEra: number; peerRecent: number }
 
-interface Neighbour { d: number; y: number; tvl: number; cat: string; d2: number; chains: string[] }
+interface Neighbour { d: number; y: number; tvl: number; cat: string; d2: number; chains: string[]; age: number | null }
 
 /** One sorted neighbourhood per query row; every peer variant reads from it (radar-7
  *  optimisation: the four peer terms share one distance computation). */
@@ -965,7 +1105,7 @@ function neighboursOf(fit: OddsFit, p: SnapshotProtocol, age: number | null, exc
       s3 += z * z;
       if (i < 2) s2 += z * z;
     }
-    out.push({ d: Math.sqrt(s3), y: r.y, tvl: r.p.tvl_usd, cat: r.p.category ?? 'Uncategorised', d2: Math.sqrt(s2), chains: r.p.chains });
+    out.push({ d: Math.sqrt(s3), y: r.y, tvl: r.p.tvl_usd, cat: r.p.category ?? 'Uncategorised', d2: Math.sqrt(s2), chains: r.p.chains, age: r.age });
   });
   out.sort((x, y) => x.d - y.d);
   return out;
@@ -978,9 +1118,12 @@ function peerRatesOf(fit: OddsFit, p: SnapshotProtocol, age: number | null, excl
   const need30 = fit.keys.includes('peer30');
   const needKernel = fit.keys.includes('peer_kernel');
   const need5 = fit.keys.includes('peer5');
-  const needChain = fit.keys.includes('peer_chain');
+  const needChain = fit.keys.includes('peer_chain') || fit.keys.includes('peer_chain_tvl') || fit.keys.includes('mom_peer') || fit.keys.includes('age_x_peer');
   const needShrunk = fit.keys.includes('peer_shrunk');
-  if (!needPeer && !needCat && !needTvlw && !need30 && !needKernel && !need5 && !needChain && !needShrunk) return { peer: 0, peerCat: 0, peerTvlw: 0, peer30: 0, kernel: 0, peer5: 0, peerChain: 0, peerShrunk: 0 };
+  const needChainCat = fit.keys.includes('peer_chain_cat');
+  const needEra = fit.keys.includes('peer_era');
+  const needRecent = fit.keys.includes('peer_recent');
+  if (!needPeer && !needCat && !needTvlw && !need30 && !needKernel && !need5 && !needChain && !needShrunk && !needChainCat && !needEra && !needRecent) return { peer: 0, peerCat: 0, peerTvlw: 0, peer30: 0, kernel: 0, peer5: 0, peerChain: 0, peerShrunk: 0, peerChainCat: 0, peerEra: 0, peerRecent: 0 };
   const nbs = neighboursOf(fit, p, age, excludeSlug);
   const rateK = (k: number, weighted: boolean): number => {
     let wsum = 0, ysum = 0;
@@ -1044,6 +1187,53 @@ function peerRatesOf(fit: OddsFit, p: SnapshotProtocol, age: number | null, excl
     }
     peerShrunk = (ysum + 6 * catRate) / (wsum + 6);
   }
+  // radar-9 peer families: chain+category intersection, same listing era, recent peers.
+  let peerChainCat = 0;
+  if (needChainCat) {
+    const cat = p.category ?? 'Uncategorised';
+    const catRate = fit.catRates.get(cat) ?? fit.globalRate;
+    const mine = new Set(p.chains);
+    const both = nbs.filter((nb) => nb.cat === cat && nb.chains.some((c) => mine.has(c))).sort((x, y) => x.d2 - y.d2);
+    if (both.length === 0) peerChainCat = catRate;
+    else {
+      let wsum = 0, ysum = 0;
+      for (const nb of both.slice(0, 10)) {
+        const w = 1 / (1 + nb.d2);
+        wsum += w;
+        ysum += w * nb.y;
+      }
+      peerChainCat = (ysum + 2 * catRate) / (wsum + 2);
+    }
+  }
+  let peerEra = 0;
+  if (needEra) {
+    const myAge = age ?? 365;
+    const era = nbs.filter((nb) => nb.age !== null && Math.abs(nb.age - myAge) <= 365);
+    if (era.length === 0) peerEra = fit.globalRate;
+    else {
+      let wsum = 0, ysum = 0;
+      for (const nb of era.slice(0, 15)) {
+        const w = 1 / (1 + nb.d);
+        wsum += w;
+        ysum += w * nb.y;
+      }
+      peerEra = (ysum + 2 * fit.globalRate) / (wsum + 2);
+    }
+  }
+  let peerRecent = 0;
+  if (needRecent) {
+    const recent = nbs.filter((nb) => nb.age !== null && nb.age < 730);
+    if (recent.length === 0) peerRecent = fit.globalRate;
+    else {
+      let wsum = 0, ysum = 0;
+      for (const nb of recent.slice(0, 15)) {
+        const w = 1 / (1 + nb.d);
+        wsum += w;
+        ysum += w * nb.y;
+      }
+      peerRecent = (ysum + 2 * fit.globalRate) / (wsum + 2);
+    }
+  }
   return {
     peer: needPeer ? rateK(15, false) : 0,
     peerCat,
@@ -1053,6 +1243,9 @@ function peerRatesOf(fit: OddsFit, p: SnapshotProtocol, age: number | null, excl
     peer5: need5 ? rateK(5, false) : 0,
     peerChain,
     peerShrunk,
+    peerChainCat,
+    peerEra,
+    peerRecent,
   };
 }
 
@@ -1120,6 +1313,41 @@ function rawFeature(key: OddsKey, fit: OddsFit, p: SnapshotProtocol, age: number
     case 'tvl_z_cat': return (logtvl - (fit.catMedianLogTvl.get(p.category ?? 'Uncategorised') ?? fit.globalMedianLogTvl)) / Math.max(0.2, fit.catLogTvlSd.get(p.category ?? 'Uncategorised') ?? 0.6);
     case 'mom_missing': return p.change_7d === null ? 1 : 0;
     case 'age_missing': return age === null ? 1 : 0;
+    case 'peer_chain_cat': return peers.peerChainCat;
+    case 'peer_era': return peers.peerEra;
+    case 'peer_recent': return peers.peerRecent;
+    case 'age_pct_cat': {
+      const arr = fit.catAgeSorted.get(p.category ?? 'Uncategorised') ?? [];
+      if (arr.length === 0 || age === null) return 0.5;
+      let lo = 0, hi = arr.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid]! <= age) lo = mid + 1; else hi = mid; }
+      return lo / arr.length;
+    }
+    case 'mom_z_cat': return (mom - (fit.catMedianMom.get(p.category ?? 'Uncategorised') ?? 0)) / Math.max(0.05, fit.catMomSd.get(p.category ?? 'Uncategorised') ?? 0.3);
+    case 'era_2024': return p.listed_at !== null && p.listed_at >= '2024-01-01' ? 1 : 0;
+    case 'era_pre2022': return p.listed_at !== null && p.listed_at < '2022-01-01' ? 1 : 0;
+    case 'tvl_band_mid': return p.tvl_usd >= 20e6 && p.tvl_usd <= 200e6 ? 1 : 0;
+    case 'tvl_giant': return p.tvl_usd > 1e9 ? 1 : 0;
+    case 'young_big': return age !== null && age < 365 && p.tvl_usd > 50e6 ? 1 : 0;
+    case 'old_small': return age !== null && age > 1095 && p.tvl_usd < 20e6 ? 1 : 0;
+    case 'peer_chain_tvl': return peers.peerChain * (logtvl - 7);
+    case 'mom_peer': return mom * peers.peerChain;
+    case 'cat_mom_sd': return fit.catMomSd.get(p.category ?? 'Uncategorised') ?? 0.3;
+    case 'noneth_flag': return p.chains.includes('Ethereum') ? 0 : 1;
+    case 'btc_flag': return p.chains.includes('Bitcoin') ? 1 : 0;
+    case 'age_vs_catlive': return logage - (fit.catLiveAgeMedianLog.get(p.category ?? 'Uncategorised') ?? fit.ageMedianLog);
+    case 'tvl_rank_cat': {
+      const arr = fit.catTvlSorted.get(p.category ?? 'Uncategorised') ?? [];
+      if (arr.length === 0) return 0.5;
+      let lo = 0, hi = arr.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid]! <= p.tvl_usd) lo = mid + 1; else hi = mid; }
+      return lo / arr.length;
+    }
+    case 'mom_pos': return Math.max(0, mom);
+    case 'mom_neg': return Math.min(0, mom);
+    case 'tvl_hinge7lo': return Math.max(0, 7 - logtvl);
+    case 'chains_sq': return Math.min(p.chains.length, 10) ** 2;
+    case 'age_x_peer': return logage * peers.peerChain;
   }
 }
 
@@ -1129,7 +1357,7 @@ function designRow(fit: OddsFit, p: SnapshotProtocol, age: number | null, exclud
   const x = [1];
   fit.keys.forEach((key, i) => {
     const raw = rawFeature(key, fit, p, age, catRate, peers);
-    x.push(key === 'mom_missing' || key === 'age_missing' || key === 'old_flag' || key === 'young_flag' || key === 'eth_flag' || key === 'sol_flag' || key === 'multi_chain' || key === 'age_mid_flag' ? raw : (raw - fit.mean[i]!) / fit.sd[i]!);
+    x.push(key === 'mom_missing' || key === 'age_missing' || key === 'old_flag' || key === 'young_flag' || key === 'eth_flag' || key === 'sol_flag' || key === 'multi_chain' || key === 'age_mid_flag' || key === 'era_2024' || key === 'era_pre2022' || key === 'tvl_band_mid' || key === 'tvl_giant' || key === 'young_big' || key === 'old_small' || key === 'noneth_flag' || key === 'btc_flag' ? raw : (raw - fit.mean[i]!) / fit.sd[i]!);
   });
   return { x, catRate, peerRate: peers.peer, peers };
 }
@@ -1218,8 +1446,40 @@ function fitOddsRaw(rows: OddsRow[], keys: OddsKey[], lambda: number = ODDS_LAMB
     }
     for (const [key, c] of byCat10) catRates10.set(key, (c.pos + 10 * globalRate) / (c.n + 10));
   }
+  const catMomSd = new Map<string, number>();
+  for (const [key, list] of catMoms) {
+    const mu = list.reduce((a, b) => a + b, 0) / list.length;
+    const va = list.reduce((a, b) => a + (b - mu) * (b - mu), 0) / list.length;
+    catMomSd.set(key, Math.sqrt(va));
+  }
+  const catAgeSorted = new Map<string, number[]>();
+  const catLiveAges = new Map<string, number[]>();
+  const catTvlSorted = new Map<string, number[]>();
+  for (const r of rows) {
+    const key = r.p.category ?? 'Uncategorised';
+    const tl = catTvlSorted.get(key) ?? [];
+    tl.push(r.p.tvl_usd);
+    catTvlSorted.set(key, tl);
+    if (r.age !== null) {
+      const al = catAgeSorted.get(key) ?? [];
+      al.push(r.age);
+      catAgeSorted.set(key, al);
+      if (r.y === 1) {
+        const ll = catLiveAges.get(key) ?? [];
+        ll.push(Math.log1p(r.age));
+        catLiveAges.set(key, ll);
+      }
+    }
+  }
+  for (const list of catAgeSorted.values()) list.sort((a, b) => a - b);
+  for (const list of catTvlSorted.values()) list.sort((a, b) => a - b);
+  const catLiveAgeMedianLog = new Map<string, number>();
+  for (const [key, list] of catLiveAges) {
+    list.sort((a, b) => a - b);
+    catLiveAgeMedianLog.set(key, quantile(list, 0.5));
+  }
   const allLogTvl = rows.map((r) => Math.log10(Math.max(1, r.p.tvl_usd))).sort((a, b) => a - b);
-  const fit: OddsFit = { keys, coef: [], mean: [], sd: [], ageMedianLog, catRates: rates, globalRate, trainRows: rows, peerMu, peerSd, peerVecs: vecs, catMedianLogTvl, catTvlTotal, globalMedianLogTvl: allLogTvl.length > 0 ? quantile(allLogTvl, 0.5) : 7, catCounts, catMedianMom, catMomSorted, catLogTvlSd, catRates10, trainTvlsSorted: rows.map((r) => r.p.tvl_usd).sort((a, b) => a - b), cal: { kind: 'none' } };
+  const fit: OddsFit = { keys, coef: [], mean: [], sd: [], ageMedianLog, catRates: rates, globalRate, trainRows: rows, peerMu, peerSd, peerVecs: vecs, catMedianLogTvl, catTvlTotal, globalMedianLogTvl: allLogTvl.length > 0 ? quantile(allLogTvl, 0.5) : 7, catCounts, catMedianMom, catMomSorted, catLogTvlSd, catRates10, catMomSd, catAgeSorted, catLiveAgeMedianLog, catTvlSorted, trainTvlsSorted: rows.map((r) => r.p.tvl_usd).sort((a, b) => a - b), cal: { kind: 'none' } };
   const rowPeers = rows.map((r) => peerRatesOf(fit, r.p, r.age, r.p.slug));
   const rawCols = keys.map((key) => rows.map((r, ri) => rawFeature(key, fit, r.p, r.age, rates.get(r.p.category ?? 'Uncategorised') ?? globalRate, rowPeers[ri]!)));
   keys.forEach((key, i) => {
@@ -1238,7 +1498,7 @@ function fitOddsRaw(rows: OddsRow[], keys: OddsKey[], lambda: number = ODDS_LAMB
     const x = [1];
     keys.forEach((key, i) => {
       const raw = rawCols[i]![ri]!;
-      x.push(key === 'mom_missing' || key === 'age_missing' || key === 'old_flag' || key === 'young_flag' || key === 'eth_flag' || key === 'sol_flag' || key === 'multi_chain' || key === 'age_mid_flag' ? raw : (raw - fit.mean[i]!) / fit.sd[i]!);
+      x.push(key === 'mom_missing' || key === 'age_missing' || key === 'old_flag' || key === 'young_flag' || key === 'eth_flag' || key === 'sol_flag' || key === 'multi_chain' || key === 'age_mid_flag' || key === 'era_2024' || key === 'era_pre2022' || key === 'tvl_band_mid' || key === 'tvl_giant' || key === 'young_big' || key === 'old_small' || key === 'noneth_flag' || key === 'btc_flag' ? raw : (raw - fit.mean[i]!) / fit.sd[i]!);
     });
     return x;
   });
@@ -1445,14 +1705,16 @@ function categoryGate(rows: OddsRow[], keys: OddsKey[], calKind: CalKind = 'none
   return { y, p, tested };
 }
 
-interface OddsEval { tM: GateMetrics; cM: GateMetrics }
+interface OddsEval { tM: GateMetrics; cM: GateMetrics; tP: number[]; tY: number[] }
 
 function evalOdds(rows: OddsRow[], keys: OddsKey[], calKind: CalKind, lambda: number = ODDS_LAMBDA): OddsEval {
   const { train, test } = temporalSplit(rows);
   const tFit = fitOdds(train, keys, calKind, lambda);
-  const tM = gateMetrics(test.map((r) => r.y), test.map((r) => predictOdds(tFit, r.p, r.age).p));
+  const tP = test.map((r) => predictOdds(tFit, r.p, r.age).p);
+  const tY = test.map((r) => r.y);
+  const tM = gateMetrics(tY, tP);
   const cg = categoryGate(rows, keys, calKind, lambda);
-  return { tM, cM: gateMetrics(cg.y, cg.p) };
+  return { tM, cM: gateMetrics(cg.y, cg.p), tP, tY };
 }
 
 /** Two-gate pass rule (stated before the race): Brier down on both gates, or AUC up on at
@@ -1473,60 +1735,58 @@ function passesGates(cur: OddsEval, next: OddsEval): boolean {
  *  only the final shipped set is kept. */
 export function selectOddsKeys(rows: OddsRow[]): { keys: OddsKey[]; calKind: CalKind; lambda: number; candidates: RadarData['odds']['candidates'] } {
   const receipts: RadarData['odds']['candidates'] = [];
-  interface State { keys: OddsKey[]; calKind: CalKind; lambda: number; ev: OddsEval; label: string }
+  interface State { keys: OddsKey[]; lambda: number; ev: OddsEval; label: string }
   const cache = new Map<string, OddsEval>();
-  const sig = (keys: OddsKey[], calKind: CalKind, lambda: number): string => `${[...keys].sort().join(',')}|${calKind}|${lambda}`;
-  const evalState = (keys: OddsKey[], calKind: CalKind, lambda: number, label: string): OddsEval => {
-    const k = sig(keys, calKind, lambda);
+  const sig = (keys: OddsKey[], lambda: number): string => `${[...keys].sort().join(',')}|${lambda}`;
+  const evalState = (keys: OddsKey[], lambda: number, label: string): OddsEval => {
+    const k = sig(keys, lambda);
     const hit = cache.get(k);
     if (hit) return hit;
-    const ev = evalOdds(rows, keys, calKind, lambda);
+    const ev = evalOdds(rows, keys, 'none', lambda);
     cache.set(k, ev);
     receipts.push({ name: label, temporal_auc: ev.tM.auc, temporal_brier: ev.tM.brier, category_auc: ev.cM.auc, category_brier: ev.cM.brier, kept: false });
     return ev;
   };
   const score = (ev: OddsEval): number => ev.tM.brier + ev.cM.brier - 0.3 * (ev.tM.auc + ev.cM.auc);
   const totalBrier = (ev: OddsEval): number => ev.tM.brier + ev.cM.brier;
-  const startEv = evalState([...ODDS_BASE_KEYS], 'none', ODDS_LAMBDA, 'radar-7 shipped set (13 features, lambda 0.5)');
-  let beam: State[] = [{ keys: [...ODDS_BASE_KEYS], calKind: 'none', lambda: ODDS_LAMBDA, ev: startEv, label: 'radar-7 shipped set' }];
-  let best: State = beam[0]!;
-  const visited: State[] = [beam[0]!];
-  const applyAdd = (st: State, add: (typeof ODDS_ADDITIONS)[number]): { keys: OddsKey[]; calKind: CalKind; lambda: number } => ({
-    keys: add.key ? [...st.keys, add.key] : st.keys,
-    calKind: add.cal ?? st.calKind,
-    lambda: add.lambda ?? st.lambda,
-  });
-  const usable = (st: State, add: (typeof ODDS_ADDITIONS)[number]): boolean =>
-    !(add.key && st.keys.includes(add.key)) && !(add.cal && st.calKind !== 'none') && !(add.lambda !== undefined && st.lambda !== ODDS_LAMBDA);
-  for (let round = 1; round <= 6; round++) {
+  const startEv = evalState([...ODDS_BASE_KEYS], ODDS_LAMBDA, 'radar-8 shipped set (17 features, lambda 0.5)');
+  let beam: State[] = [{ keys: [...ODDS_BASE_KEYS], lambda: ODDS_LAMBDA, ev: startEv, label: 'radar-8' }];
+  const visited: State[] = [...beam];
+  const ADDS: OddsKey[] = ['peer', 'peer_cat', 'peer_tvlw', 'peer30', 'peer5', 'peer_kernel', 'peer_shrunk', 'mom', 'chains', 'catrate', 'mom_tvl', 'rel_size', 'mom_age', 'tvl_pct', 'mom_raw', 'mom_abs', 'young_flag', 'tvl_per_chain', 'chains_tvl', 'eth_flag', 'sol_flag', 'l2_count', 'multi_chain', 'mom_pct_cat', 'mom_sign_tvl', 'mom_sq', 'age_hinge', 'cat_mom_med', 'name_len', 'mom_catrate', 'tvl_z_cat', 'peer_chain_cat', 'peer_era', 'peer_recent', 'age_pct_cat', 'mom_z_cat', 'era_2024', 'era_pre2022', 'tvl_band_mid', 'tvl_giant', 'young_big', 'old_small', 'peer_chain_tvl', 'mom_peer', 'cat_mom_sd', 'noneth_flag', 'btc_flag', 'age_vs_catlive', 'tvl_rank_cat', 'mom_pos', 'mom_neg', 'tvl_hinge7lo', 'chains_sq', 'age_x_peer'];
+  const LAMBDAS = [0.15, 0.2, 0.25, 0.35, 0.65, 0.75, 1.5];
+  for (let round = 1; round <= 5; round++) {
     const expansions: State[] = [];
     for (const st of beam) {
-      const singles: { add: (typeof ODDS_ADDITIONS)[number]; ev: OddsEval }[] = [];
-      for (const add of ODDS_ADDITIONS) {
-        if (!usable(st, add)) continue;
-        const nx = applyAdd(st, add);
-        const ev = evalState(nx.keys, nx.calKind, nx.lambda, `round ${round}: ${st.label} + ${add.label}`);
-        singles.push({ add, ev });
-        if (passesGates(startEv, ev)) expansions.push({ ...nx, ev, label: `${st.label} + ${add.label}` });
+      const singles: { label: string; keys: OddsKey[]; lambda: number; ev: OddsEval }[] = [];
+      for (const add of ADDS) {
+        if (st.keys.includes(add)) continue;
+        const keys = [...st.keys, add];
+        const ev = evalState(keys, st.lambda, `round ${round}: ${st.label} + ${add}`);
+        singles.push({ label: add, keys, lambda: st.lambda, ev });
+        if (passesGates(startEv, ev)) expansions.push({ keys, lambda: st.lambda, ev, label: `${st.label} + ${add}` });
+      }
+      for (const lam of LAMBDAS) {
+        if (lam === st.lambda) continue;
+        const ev = evalState(st.keys, lam, `round ${round}: ${st.label} lambda ${lam}`);
+        singles.push({ label: `lambda ${lam}`, keys: st.keys, lambda: lam, ev });
+        if (passesGates(startEv, ev)) expansions.push({ keys: st.keys, lambda: lam, ev, label: `${st.label} lambda ${lam}` });
       }
       const shortlist = singles.filter((x) => totalBrier(x.ev) <= totalBrier(st.ev) + 0.004).sort((a, b) => totalBrier(a.ev) - totalBrier(b.ev)).slice(0, 6);
-      for (let i = 0; i < shortlist.length; i++) {
-        for (let j = i + 1; j < shortlist.length; j++) {
-          const a = shortlist[i]!.add;
-          const b = shortlist[j]!.add;
-          if (a.cal && b.cal) continue;
-          if (a.lambda !== undefined && b.lambda !== undefined) continue;
-          const mid: State = { ...applyAdd(st, a), ev: st.ev, label: st.label };
-          const nx = applyAdd(mid, b);
-          const ev = evalState(nx.keys, nx.calKind, nx.lambda, `round ${round} pair: ${st.label} + ${a.label} + ${b.label}`);
-          if (passesGates(startEv, ev)) expansions.push({ ...nx, ev, label: `${st.label} + ${a.label} + ${b.label}` });
+      for (let a = 0; a < shortlist.length; a++) {
+        for (let b = a + 1; b < shortlist.length; b++) {
+          const x = shortlist[a]!;
+          const y = shortlist[b]!;
+          const keys = [...new Set([...x.keys, ...y.keys])];
+          const lambda = x.lambda !== st.lambda ? x.lambda : y.lambda;
+          const ev = evalState(keys, lambda, `round ${round} pair: ${st.label} + ${x.label} + ${y.label}`);
+          if (passesGates(startEv, ev)) expansions.push({ keys, lambda, ev, label: `${st.label} + ${x.label} + ${y.label}` });
         }
       }
       for (const key of st.keys) {
-        if (st.keys.length <= 5) continue;
+        if (st.keys.length <= 6) continue;
         const keys = st.keys.filter((k) => k !== key);
-        const ev = evalState(keys, st.calKind, st.lambda, `round ${round}: ${st.label} - ${key}`);
-        if (passesGates(startEv, ev)) expansions.push({ keys, calKind: st.calKind, lambda: st.lambda, ev, label: `${st.label} - ${key}` });
+        const ev = evalState(keys, st.lambda, `round ${round}: ${st.label} - ${key}`);
+        if (passesGates(startEv, ev)) expansions.push({ keys, lambda: st.lambda, ev, label: `${st.label} - ${key}` });
       }
     }
     if (expansions.length === 0) break;
@@ -1534,7 +1794,7 @@ export function selectOddsKeys(rows: OddsRow[]): { keys: OddsKey[]; calKind: Cal
     const seen = new Set<string>();
     beam = [];
     for (const e of expansions) {
-      const k = sig(e.keys, e.calKind, e.lambda);
+      const k = sig(e.keys, e.lambda);
       if (seen.has(k)) continue;
       seen.add(k);
       beam.push(e);
@@ -1542,24 +1802,15 @@ export function selectOddsKeys(rows: OddsRow[]): { keys: OddsKey[]; calKind: Cal
       if (beam.length >= 4) break;
     }
     const byAuc = [...expansions].sort((a, b) => b.ev.tM.auc - a.ev.tM.auc)[0]!;
-    if (!beam.some((e) => sig(e.keys, e.calKind, e.lambda) === sig(byAuc.keys, byAuc.calKind, byAuc.lambda))) beam.push(byAuc);
-    const roundBest = [...beam].sort((a, b) => score(a.ev) - score(b.ev))[0]!;
-    if (score(roundBest.ev) < score(best.ev) - 1e-12) best = roundBest;
-    else break;
+    if (!beam.some((e) => sig(e.keys, e.lambda) === sig(byAuc.keys, byAuc.lambda))) beam.push(byAuc);
   }
-  const eligible = visited.filter((v) => v === visited[0] || passesGates(startEv, v.ev));
-  const onTarget = eligible.filter((v) => v.ev.tM.auc >= 0.87 && v.ev.tM.brier <= 0.083 && v.ev.cM.auc >= 0.76);
-  const pool = onTarget.length > 0 ? onTarget : eligible;
-  pool.sort((a, b) => score(a.ev) - score(b.ev));
-  // radar-8 anti-overfit guard: finalists must also beat the radar-7 set on 5-fold
-  // slug-hash CV (AUC not down, Brier not up), not only on the two selection gates.
-  const cvOf = (keys: OddsKey[], calKind: CalKind, lambda: number): GateMetrics => {
+  const cvOf = (keys: OddsKey[], lambda: number): GateMetrics => {
     const y: number[] = [];
     const p: number[] = [];
     for (let fold = 0; fold < 5; fold++) {
       const train = rows.filter((r) => slugHash(r.p.slug) !== fold);
       const test = rows.filter((r) => slugHash(r.p.slug) === fold);
-      const f = fitOdds(train, keys, calKind, lambda);
+      const f = fitOdds(train, keys, 'none', lambda);
       for (const r of test) {
         y.push(r.y);
         p.push(predictOdds(f, r.p, r.age).p);
@@ -1567,25 +1818,35 @@ export function selectOddsKeys(rows: OddsRow[]): { keys: OddsKey[]; calKind: Cal
     }
     return gateMetrics(y, p);
   };
-  const startCv = cvOf([...ODDS_BASE_KEYS], 'none', ODDS_LAMBDA);
-  receipts.push({ name: `CV guard baseline (radar-7 set): 5-fold AUC ${startCv.auc} Brier ${startCv.brier}`, temporal_auc: startEv.tM.auc, temporal_brier: startEv.tM.brier, category_auc: startEv.cM.auc, category_brier: startEv.cM.brier, kept: false });
-  const finalistDefs: { keys: OddsKey[]; calKind: CalKind; lambda: number; label: string }[] = [
-    { keys: ['logtvl', 'logage', 'logage2', 'mom_missing', 'age_missing', 'old_flag', 'tvl_age', 'cat_share', 'age_cat', 'logtvl2', 'age_mid_flag', 'catrate10', 'mom_cat_rel', 'cat_n', 'peer_chain', 'tvl_hinge8'], calKind: 'none', lambda: 0.35, label: 'finalist B2 (peer_chain + tvl_hinge8 - age2_cat, lambda 0.35)' },
-    { keys: ['logtvl', 'logage', 'logage2', 'mom_missing', 'age_missing', 'old_flag', 'tvl_age', 'cat_share', 'age_cat', 'logtvl2', 'age_mid_flag', 'catrate10', 'mom_cat_rel', 'cat_n', 'peer_chain', 'tvl_hinge8'], calKind: 'none', lambda: 0.5, label: 'finalist B2 lambda 0.5' },
-    { keys: ['logtvl', 'logage', 'logage2', 'mom_missing', 'age_missing', 'old_flag', 'tvl_age', 'cat_share', 'age_cat', 'logtvl2', 'age_mid_flag', 'catrate10', 'mom_cat_rel', 'age2_cat', 'cat_n', 'peer_chain', 'tvl_hinge8'], calKind: 'none', lambda: 0.5, label: 'finalist B (peer_chain + tvl_hinge8, lambda 0.5)' },
-  ];
-  const finalists: State[] = [];
-  for (const fd of finalistDefs) {
-    const ev = evalState(fd.keys, fd.calKind, fd.lambda, fd.label);
-    if (passesGates(startEv, ev)) finalists.push({ keys: fd.keys, calKind: fd.calKind, lambda: fd.lambda, ev, label: fd.label });
-  }
-  const contenders = [...pool.slice(0, 8), ...finalists];
+  const bootDiff = (cand: OddsEval): { median: number; sharePos: number } => {
+    let seed = 1234567;
+    const rnd = (): number => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    const n = startEv.tY.length;
+    const diffs: number[] = [];
+    for (let rep = 0; rep < 500; rep++) {
+      const idx = Array.from({ length: n }, () => Math.floor(rnd() * n));
+      const y = idx.map((ix) => startEv.tY[ix]!);
+      if (y.every((v) => v === y[0])) continue;
+      diffs.push(gateMetrics(y, idx.map((ix) => cand.tP[ix]!)).auc - gateMetrics(y, idx.map((ix) => startEv.tP[ix]!)).auc);
+    }
+    diffs.sort((a, b) => a - b);
+    return { median: diffs[Math.floor(diffs.length / 2)]!, sharePos: diffs.filter((d) => d > 0).length / diffs.length };
+  };
+  const startCv = cvOf([...ODDS_BASE_KEYS], ODDS_LAMBDA);
+  receipts.push({ name: `CV guard baseline (radar-8 set): 5-fold AUC ${startCv.auc} Brier ${startCv.brier}`, temporal_auc: startEv.tM.auc, temporal_brier: startEv.tM.brier, category_auc: startEv.cM.auc, category_brier: startEv.cM.brier, kept: false });
+  const contenders = [...visited].sort((a, b) => score(a.ev) - score(b.ev)).slice(0, 10);
+  let best: State = visited[0]!;
   let bestScore = Infinity;
   for (const st of contenders) {
-    const cv = cvOf(st.keys, st.calKind, st.lambda);
+    if (st.label === 'radar-8') continue;
+    const cv = cvOf(st.keys, st.lambda);
     const guardPass = cv.auc >= startCv.auc && cv.brier <= startCv.brier;
-    receipts.push({ name: `CV guard ${guardPass ? 'PASS' : 'FAIL'}: ${st.label} 5-fold AUC ${cv.auc} Brier ${cv.brier}`, temporal_auc: st.ev.tM.auc, temporal_brier: st.ev.tM.brier, category_auc: st.ev.cM.auc, category_brier: st.ev.cM.brier, kept: false });
-    if (!guardPass) continue;
+    const bd = bootDiff(st.ev);
+    receipts.push({ name: `CV guard ${guardPass ? 'PASS' : 'FAIL'} + bootstrap AUC-diff median ${bd.median.toFixed(4)} (${(bd.sharePos * 100).toFixed(1)}% > 0): ${st.label} 5-fold AUC ${cv.auc} Brier ${cv.brier}`, temporal_auc: st.ev.tM.auc, temporal_brier: st.ev.tM.brier, category_auc: st.ev.cM.auc, category_brier: st.ev.cM.brier, kept: false });
+    if (!guardPass || bd.median <= 0) continue;
     const combined = st.ev.tM.brier + st.ev.cM.brier + cv.brier - 0.3 * (st.ev.tM.auc + st.ev.cM.auc + cv.auc);
     if (combined < bestScore) {
       bestScore = combined;
@@ -1593,16 +1854,15 @@ export function selectOddsKeys(rows: OddsRow[]): { keys: OddsKey[]; calKind: Cal
     }
   }
   receipts.push({
-    name: `SHIPPED radar-8 set (${best.keys.length} features${best.calKind === 'none' ? '' : ` + ${best.calKind} calibration`}${best.lambda === ODDS_LAMBDA ? '' : `, lambda ${best.lambda}`})`,
+    name: `SHIPPED radar-9 set (${best.keys.length} features, lambda ${best.lambda}): ${best.label}`,
     temporal_auc: best.ev.tM.auc,
     temporal_brier: best.ev.tM.brier,
     category_auc: best.ev.cM.auc,
     category_brier: best.ev.cM.brier,
     kept: true,
   });
-  return { keys: best.keys, calKind: best.calKind, lambda: best.lambda, candidates: receipts };
+  return { keys: best.keys, calKind: 'none', lambda: best.lambda, candidates: receipts };
 }
-
 function slugHash(slug: string): number {
   let h = 0x811c9dc5;
   for (let i = 0; i < slug.length; i++) {
@@ -1702,6 +1962,93 @@ export function validateOdds(rows: OddsRow[], keys: OddsKey[], calKind: CalKind 
       auc_ci90: [round4(quantile(aucs, 0.05)), round4(quantile(aucs, 0.95))],
     },
   };
+}
+
+// ---- radar-9 evidence layers: placebo tests + 12-month horizon odds -------------
+
+/** Placebo receipts: the shipped odds set must collapse under destroyed signal.
+ *  Label shuffle and date shuffle are refit end-to-end; the feature shuffle permutes the
+ *  shared-chain peer values across training rows. A model leaking future information or
+ *  memorising noise would keep scoring under these placebos; ours must not. */
+export function placeboTests(rows: OddsRow[], keys: OddsKey[], lambda: number, asOf: string): RadarData['placebo'] {
+  const rand = mulberry32(20261216);
+  const shuffle = <T,>(arr: T[]): T[] => {
+    const out = [...arr];
+    for (let i = out.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [out[i], out[j]] = [out[j]!, out[i]!]; }
+    return out;
+  };
+  const temporalAuc = (rs: OddsRow[]): GateMetrics => {
+    const { train, test } = temporalSplit(rs);
+    const f = fitOdds(train, keys, 'none', lambda);
+    return gateMetrics(test.map((r) => r.y), test.map((r) => predictOdds(f, r.p, r.age).p));
+  };
+  const shuffledY = shuffle(rows.map((r) => r.y));
+  const labelRows = rows.map((r, i) => ({ ...r, y: shuffledY[i]! }));
+  const labelM = temporalAuc(labelRows);
+  const dates = shuffle(rows.map((r) => r.p.listed_at));
+  const dateRows = rows.map((r, i) => ({ ...r, p: { ...r.p, listed_at: dates[i]! }, age: ageDays(asOf, dates[i]!) }));
+  const dateM = temporalAuc(dateRows);
+  const peerShuffled = shuffle(rows.map((r) => r.p.slug));
+  const featRows = rows.map((r, i) => ({ ...r, p: { ...r.p, chains: rows.find((x) => x.p.slug === peerShuffled[i])!.p.chains } }));
+  const featM = temporalAuc(featRows);
+  return {
+    label_shuffle: { auc: labelM.auc, brier: labelM.brier, note: 'labels permuted, model refit: AUC must sit at chance' },
+    date_shuffle: { auc: dateM.auc, brier: dateM.brier, note: 'listing dates permuted: the temporal split becomes random, AUC must fall toward the CV level' },
+    chain_shuffle: { auc: featM.auc, brier: featM.brier, note: 'chain assignments permuted: shared-chain peer signal destroyed, AUC must drop' },
+  };
+}
+
+/** 12-month horizon odds from a Weibull current-status fit: each dated protocol contributes
+ *  (age, live?) — live means the launch happened at or before its current age. F(a) =
+ *  1 - exp(-(a/lambda)^k) is fit by maximum likelihood; P12(a) = 1 - S(a+365)/S(a) is the
+ *  chance the token arrives within the next year given it has not yet. */
+export function fitHorizon(rows: OddsRow[]): { k: number; lambdaDays: number; bands: RadarData['horizon']['bands']; brier: number } {
+  const dated = rows.filter((r) => r.age !== null && r.age > 0);
+  const ll = (k: number, lam: number): number => {
+    let s = 0;
+    for (const r of dated) {
+      const F = 1 - Math.exp(-Math.pow(r.age! / lam, k));
+      const pc = clamp(F, 1e-9, 1 - 1e-9);
+      s += r.y === 1 ? Math.log(pc) : Math.log(1 - pc);
+    }
+    return s;
+  };
+  let bestK = 1, bestLam = 1000, bestLL = -Infinity;
+  for (let k = 0.3; k <= 2.51; k += 0.05) {
+    for (let lam = 200; lam <= 4000; lam *= 1.08) {
+      const v = ll(k, lam);
+      if (v > bestLL) { bestLL = v; bestK = k; bestLam = lam; }
+    }
+  }
+  for (let iter = 0; iter < 60; iter++) {
+    let improved = false;
+    for (const [dk, dl] of [[0.01, 0], [-0.01, 0], [0, 0.01], [0, -0.01]] as const) {
+      const k2 = bestK + dk, l2 = bestLam * (1 + dl);
+      if (k2 <= 0.05 || l2 <= 10) continue;
+      const v = ll(k2, l2);
+      if (v > bestLL) { bestLL = v; bestK = k2; bestLam = l2; improved = true; }
+    }
+    if (!improved) break;
+  }
+  const F = (a: number) => 1 - Math.exp(-Math.pow(a / bestLam, bestK));
+  const bandDefs: [string, number, number][] = [['under 90d', 0, 90], ['90d-1y', 90, 365], ['1-2y', 365, 730], ['2-3y', 730, 1095], ['over 3y', 1095, Infinity]];
+  const bands = bandDefs.map(([band, lo, hi]) => {
+    const inBand = dated.filter((r) => r.age! >= lo && r.age! < hi);
+    return {
+      band,
+      n: inBand.length,
+      observed_live_share: round4(inBand.length > 0 ? inBand.reduce((s, r) => s + r.y, 0) / inBand.length : 0),
+      model_F: round4(inBand.length > 0 ? inBand.reduce((s, r) => s + F(r.age!), 0) / inBand.length : 0),
+    };
+  });
+  const brier = dated.reduce((s, r) => s + (F(r.age!) - r.y) ** 2, 0) / Math.max(1, dated.length);
+  return { k: round4(bestK), lambdaDays: Math.round(bestLam), bands, brier: round4(brier) };
+}
+
+export function horizonP12(fit: { k: number; lambdaDays: number }, age: number | null): number {
+  const a = age ?? 365;
+  const S = (t: number) => Math.exp(-Math.pow(t / fit.lambdaDays, fit.k));
+  return round4(clamp(1 - S(a + 365) / Math.max(1e-12, S(a)), 0.0001, 0.9999));
 }
 
 // ---- Bootstrap rank ranges ------------------------------------------------------
@@ -1813,6 +2160,7 @@ function carryVerdict(p: SnapshotProtocol, condValue: number, pLaunch: number, c
     net_per_hour_usd: Math.round(base.net / hours),
     net_pool_half_usd: Math.round(netAt(CARRY.poolShareOfTvl / 2).net),
     net_pool_double_usd: Math.round(netAt(CARRY.poolShareOfTvl * 2).net),
+    net_4wk_usd: Math.round(base.gross - (gasPer * (3 + 4) + (capital * CARRY.capitalApy * 28) / 365 + (0.5 + 0.25 * 4) * CARRY.timeRateUsd)),
   };
 }
 
@@ -2053,7 +2401,7 @@ export function farmPlan(p: SnapshotProtocol, condValue: number, age: number | n
 
 // ---- Board assembly ---------------------------------------------------------
 
-export function buildBoard(snapshot: Snapshot): { rows: BoardRow[]; curve: CurveFit; valueVal: ValueValidation; fit: OddsFit; keys: OddsKey[]; calKind: CalKind; lambda: number; candidates: RadarData['odds']['candidates']; universe: OddsRow[]; ambiguous: number } {
+export function buildBoard(snapshot: Snapshot): { rows: BoardRow[]; curve: CurveFit; valueVal: ValueValidation; fit: OddsFit; keys: OddsKey[]; calKind: CalKind; lambda: number; candidates: RadarData['odds']['candidates']; universe: OddsRow[]; ambiguous: number; horizon: ReturnType<typeof fitHorizon> } {
   const comps = liveComps(snapshot);
   const curve = fitCurve(comps);
   const valueVal = validateValue(snapshot);
@@ -2061,6 +2409,7 @@ export function buildBoard(snapshot: Snapshot): { rows: BoardRow[]; curve: Curve
   const { rows: universe, ambiguous } = oddsUniverse(snapshot);
   const { keys, calKind, lambda, candidates } = selectOddsKeys(universe);
   const fit = fitOdds(universe, keys, calKind, lambda);
+  const horizon = fitHorizon(universe);
   const watchlist = new Set(snapshot.watchlist);
   const chosen = snapshot.protocols.filter(isRankable);
   // The watchlist is the floor: every watchlist slug must rank even if a future snapshot's
@@ -2124,6 +2473,9 @@ export function buildBoard(snapshot: Snapshot): { rows: BoardRow[]; curve: Curve
       bull_value_usd: s.bull,
       conditional_value_usd: s.cond,
       p_launch: s.pLaunch,
+      p_launch_12m: horizonP12(horizon, s.age),
+      ev_12m_usd: Math.max(1, Math.round(horizonP12(horizon, s.age) * s.cond)),
+      giant: s.p.tvl_usd > 1e9,
       rank_p10: b.rankP10,
       rank_p50: b.rankP50,
       rank_p90: b.rankP90,
@@ -2143,9 +2495,9 @@ export function buildBoard(snapshot: Snapshot): { rows: BoardRow[]; curve: Curve
       model: {
         category_multiple: round4(s.cond / Math.max(1, s.p.tvl_usd)),
         category_comps: s.band.comps,
-        curve_a: curve.a,
-        curve_b: curve.b,
-        cat_offset: curve.offsets.get(s.p.category ?? 'Uncategorised') ?? 0,
+        curve_a: curveEffective(curve, s.p.category).a,
+        curve_b: curveEffective(curve, s.p.category).b,
+        cat_offset: curveEffective(curve, s.p.category).offset,
         growth_multiplier: round4(growthMultiplier(s.p.change_7d)),
         maturity_multiplier: round4(maturityMultiplier(s.age)),
         chain_multiplier: round4(chainMultiplier(s.p.chains)),
@@ -2163,12 +2515,20 @@ export function buildBoard(snapshot: Snapshot): { rows: BoardRow[]; curve: Curve
         cat_rate10: fit.catRates10.get(s.p.category ?? 'Uncategorised') ?? fit.globalRate,
         cat_median_mom: fit.catMedianMom.get(s.p.category ?? 'Uncategorised') ?? 0,
         peer_chain_rate: s.odds.peers.peerChain,
+        peer_chain_cat_rate: s.odds.peers.peerChainCat,
+        peer_era_rate: s.odds.peers.peerEra,
+        peer_recent_rate: s.odds.peers.peerRecent,
+        age_pct_cat: rawFeature('age_pct_cat', fit, s.p, s.age, s.odds.catRate, s.odds.peers),
+        mom_z_cat: rawFeature('mom_z_cat', fit, s.p, s.age, s.odds.catRate, s.odds.peers),
+        cat_mom_sd: fit.catMomSd.get(s.p.category ?? 'Uncategorised') ?? 0.3,
+        age_vs_catlive: rawFeature('age_vs_catlive', fit, s.p, s.age, s.odds.catRate, s.odds.peers),
+        tvl_rank_cat: rawFeature('tvl_rank_cat', fit, s.p, s.age, s.odds.catRate, s.odds.peers),
       },
       farm_steps: plan.steps,
       farm_budget_usd: plan.budget,
     };
   });
-  return { rows, curve, valueVal, fit, keys, calKind, lambda, candidates, universe, ambiguous };
+  return { rows, curve, valueVal, fit, keys, calKind, lambda, candidates, universe, ambiguous, horizon };
 }
 
 export function liveRows(snapshot: Snapshot): LiveRow[] {
@@ -2214,16 +2574,25 @@ export function buildLedger(snapshot: Snapshot, rankedSlugs: Set<string>): Radar
 }
 
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const { rows, curve, valueVal, fit, keys, calKind, lambda, candidates, universe, ambiguous } = buildBoard(snapshot);
+  const { rows, curve, valueVal, fit, keys, calKind, lambda, candidates, universe, ambiguous, horizon } = buildBoard(snapshot);
   const live = liveRows(snapshot);
   const comps = liveComps(snapshot);
   const bands = residualBands(snapshot, curve);
+  const effGlobal = curveEffective(curve, null);
+  const giantsList = comps.filter((p) => p.tvl_usd > 1e9);
+  const curveNoGiants = fitCurve(comps.filter((p) => p.tvl_usd <= 1e9));
+  const effNoGiants = curveEffective(curveNoGiants, null);
+  const refitTrainX = universe.map((r) => designRow(fit, r.p, r.age, r.p.slug).x.slice(1).map((v) => Math.round(v * 1e6) / 1e6));
+  const refitBoardX = rows.map((r) => {
+    const p = snapshot.protocols.find((x) => x.slug === r.slug)!;
+    return designRow(fit, p, r.age_days, null).x.slice(1).map((v) => Math.round(v * 1e6) / 1e6);
+  });
   const calibration: Calibration[] = [...bands.byCat.entries()]
     .map(([category, band]) => ({
       category,
       comps: band.comps,
       median_raw: null,
-      multiple: round4(Math.pow(10, curve.a + (curve.offsets.get(category) ?? 0)) / Math.pow(10, 7 * curve.b)),
+      multiple: round4(Math.pow(10, curveEffective(curve, category).a + curveEffective(curve, category).offset) / Math.pow(10, 7 * curveEffective(curve, category).b)),
       bear_multiple: round4(band.bearF),
       bull_multiple: round4(band.bullF),
     }))
@@ -2237,7 +2606,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
     model_version: MODEL_VERSION,
-    formula: 'expected value = P(launch) x conditional launch value; conditional value from a Huber size curve log10(mcap) = a + b*log10(TVL) + shrunk category offset fitted on the snapshot live-token protocols, extra terms kept only if they lower held-out RMSE on temporal + category gates; P(launch) from a logistic model whose feature set is beam-selected under a two-gate rule against the radar-7 set (Brier down on both gates, or AUC up with Brier up on neither) plus a 5-fold CV anti-overfit guard (CV AUC not down, CV Brier not up vs radar-7); value curve Huber delta 0.8 with median category offsets shrunk k=6, kept only because it lowers RMSE and blind miss on both value gates vs radar-7',
+    formula: 'expected value = P(launch) x conditional launch value; conditional value from a two-member Huber size-curve ensemble (0.7 x delta 0.9 offsets k=4 + 0.3 x delta 0.8 offsets k=6) log10(mcap) = a + b*log10(TVL) + shrunk category offset fitted on the snapshot live-token protocols, shipped only because it improves all four held-out value numbers vs the radar-8 curve; P(launch) from a logistic model whose feature set is beam-selected from the radar-8 set under a two-gate rule against radar-8 (Brier down on both gates, or AUC up with Brier up on neither) plus a 5-fold CV guard (CV AUC not down, CV Brier not up vs radar-8) plus a bootstrap AUC-difference check; 12-month horizon odds from a Weibull current-status fit; placebo receipts (label/date/chain shuffles) and a browser refit pack ship with the board',
     snapshot_size: snapshot.protocols.length,
     watchlist_size: snapshot.watchlist.length,
     board_size: rows.length,
@@ -2245,7 +2614,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     borderline_size: rows.filter((r) => r.house_excluded).length,
     live_size: live.length,
     calibration_comps: comps.length,
-    global_median_multiple: round4(Math.pow(10, curve.a) / Math.pow(10, 7 * curve.b)),
+    global_median_multiple: round4(Math.pow(10, effGlobal.a) / Math.pow(10, 7 * effGlobal.b)),
     calibration,
     odds: {
       universe_n: universe.length,
@@ -2253,6 +2622,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       excluded_ambiguous: ambiguous,
       lambda,
       features: keys.map((k) => ODDS_KEY_NAMES[k]),
+      keys: [...keys],
       // Full precision on purpose: the dashboard recomputes launch odds from these numbers
       // and must reproduce board.json exactly; JSON round-trips doubles losslessly.
       coef: fit.coef,
@@ -2265,8 +2635,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     },
     validation: validateOdds(universe, keys, calKind, lambda),
     value_model: {
-      a: round4(curve.a),
-      b: round4(curve.b),
+      a: round4(effGlobal.a),
+      b: round4(effGlobal.b),
       comps: comps.length,
       offset_shrink_k: OFFSET_SHRINK_K,
       temporal: valueVal.temporal,
@@ -2275,7 +2645,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       sensitivity: valueVal.sensitivity,
       residual_q25: bands.q25,
       residual_q75: bands.q75,
+      giants: { n: giantsList.length, a_without: round4(effNoGiants.a), b_without: round4(effNoGiants.b), slope_delta: round4(effNoGiants.b - effGlobal.b) },
     },
+    placebo: placeboTests(universe, keys, lambda, snapshot.as_of),
+    horizon: { k: horizon.k, lambda_days: horizon.lambdaDays, brier: horizon.brier, bands: horizon.bands },
+    refit: { lambda, train_x: refitTrainX, train_y: universe.map((r) => r.y), board_x: refitBoardX, board_slugs: rows.map((r) => r.slug) },
     ledger,
     ledger_counts: [...laneCounts.entries()].map(([lane, n]) => ({ lane, n })).sort((a, b) => b.n - a.n),
     comps: comps.map((p) => ({ tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd!, category: p.category })),

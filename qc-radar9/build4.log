@@ -1,0 +1,3 @@
+token radar: 758 protocols, 40 watchlist, 198 ranked (138 early, 20 borderline), calibrated on 128 live comps (global median 0.1032x)
+token radar: odds universe 290 (92 live); temporal gate AUC 0.9698 Brier 0.062 (n=79); category gate AUC 0.7773 Brier 0.1573 (n=221); bootstrap 500 reps; board hash 46371c08
+token radar: wrote board.json, data.js, dashboard (15 files), screenshots (4) and dossier.json to out2
